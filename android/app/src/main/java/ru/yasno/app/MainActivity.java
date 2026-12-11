@@ -27,7 +27,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 
 public class MainActivity extends Activity {
-    private static final int PORT = 18765, MIC_REQUEST = 100, FILE_REQUEST = 101;
+    private static final int PORT = 18766, MIC_REQUEST = 100, FILE_REQUEST = 101;
     private static final String ORIGIN = "http://127.0.0.1:" + PORT;
     private WebView web;
     private ServerSocket server;

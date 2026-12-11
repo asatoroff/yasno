@@ -1,6 +1,7 @@
 import './style.css';
 import { createIcons, MessageCircle, Settings, AudioLines, ArrowUpRight, Maximize2, Minimize2, Mic, Square, Trash2, Copy, Check, Sun, Moon, ChevronRight, ShieldCheck, Download, CircleHelp, Volume2, SlidersHorizontal, X, ExternalLink, Upload, LoaderCircle, Smartphone, PanelLeftClose } from 'lucide';
 import * as Vosk from 'vosk-browser';
+import { microphoneError } from './microphone.js';
 
 const icons={MessageCircle,Settings,AudioLines,ArrowUpRight,Maximize2,Minimize2,Mic,Square,Trash2,Copy,Check,Sun,Moon,ChevronRight,ShieldCheck,Download,CircleHelp,Volume2,SlidersHorizontal,X,ExternalLink,Upload,LoaderCircle,Smartphone,PanelLeftClose};
 const icon=(name,cls='')=>`<i data-lucide="${name}" class="${cls}"></i>`;
@@ -59,28 +60,58 @@ async function getModel(){const db=await openDB();return new Promise((resolve,re
 async function saveModel(file){const db=await openDB();return new Promise((resolve,reject)=>{const tx=db.transaction('models','readwrite');tx.objectStore('models').put(file,'ru');tx.oncomplete=()=>{db.close();resolve()};tx.onerror=()=>{db.close();reject(tx.error)}})}
 function modelStatus(){ $('#modelStatus').textContent=state.modelFile?`Модель сохранена на устройстве · ${(state.modelFile.size/1024/1024).toFixed(0)} МБ`:'Модель не установлена · необходима для распознавания'; }
 const isAndroidApp=navigator.userAgent.includes('YasnoAndroid/');
+let builtinModel=isAndroidApp && localStorage.getItem('yasno-custom-model')!=='yes';
+let modelPreparing = !builtinModel;
 if(isAndroidApp){const link=$('#apkDownload');link.removeAttribute('href');link.removeAttribute('download');link.setAttribute('aria-disabled','true');link.textContent='Приложение установлено'}
-getModel().then(async file=>{state.modelFile=file;if(!file&&isAndroidApp){$('#modelStatus').textContent='Подготавливаем встроенную модель…';const response=await fetch('/bundled-model.bin');if(!response.ok)throw new Error('Bundled model unavailable');file=await response.blob();await saveModel(file);state.modelFile=file}modelStatus()}).catch(()=>{$('#modelStatus').textContent='Не удалось сохранить модель. Проверьте свободное место.'});
-async function installModel(file){if(state.listening||state.starting){toast('Сначала остановите разговор');return}if(!file || file.size<100000){toast('Файл модели слишком мал или пуст');return}await saveModel(file);state.modelFile=file;if(state.model){state.model.terminate();state.model=null}modelStatus();toast('Модель сохранена. Теперь можно общаться офлайн.')}
+if(builtinModel){$('#modelStatus').textContent='Русская модель встроена в приложение и доступна офлайн.'}
+else getModel().then(file=>{state.modelFile=file;modelStatus()}).catch(()=>{$('#modelStatus').textContent='Не удалось открыть хранилище модели.'}).finally(()=>{modelPreparing=false});
+async function installModel(file){if(state.listening||state.starting){toast('Сначала остановите разговор');return}if(!file || file.size<100000){toast('Файл модели слишком мал или пуст');return}await saveModel(file);state.modelFile=file;builtinModel=false;if(isAndroidApp)localStorage.setItem('yasno-custom-model','yes');if(state.model){state.model.terminate();state.model=null}modelStatus();toast('Модель сохранена. Теперь можно общаться офлайн.')}
 $('#modelUpload').onchange=async e=>{try{await installModel(e.target.files[0])}catch{toast('Не удалось сохранить модель. Проверьте свободное место.')}e.target.value=''};
 $('#downloadModel').onclick=async()=>{const b=$('#downloadModel');b.disabled=true;b.textContent='Загрузка модели…';try{const r=await fetch(modelURL);if(!r.ok)throw Error();const file=await r.blob();await installModel(file)}catch{toast('Не удалось скачать модель. Проверьте интернет или выберите файл вручную.')}finally{b.disabled=false;b.innerHTML=icon('download')+' Скачать модель';refreshIcons()}};
 
 function renderTranscript(){const has=!!(state.final||state.partial);$('#emptyState').hidden=has;$('#transcriptText').hidden=!has;$('#finalText').textContent=state.final;$('#partialText').textContent=state.partial?(state.final?' ':'')+state.partial:'';const body=$('#transcriptBody');body.scrollTop=body.scrollHeight}
 function renderListening(){const active=state.listening;$('#listenLabel').textContent=state.starting?'Подготовка модели…':active?'Микрофон включён':'Микрофон выключен';$('#micTitle').textContent=state.starting?'Подготавливаемся…':active?'Я вас слушаю':'Готовы к разговору?';$('#micDescription').textContent=state.starting?'Загружаем модель распознавания в память устройства.':active?'Говорите спокойно и чётко. Слова появятся слева.':'Включите микрофон, чтобы начать переводить речь в текст.';$('#listenBtn').disabled=state.starting;$('#listenBtn').innerHTML=icon(active?'square':'mic')+` <span>${active?'Остановить':'Начать разговор'}</span>`;$('.listen-card').classList.toggle('is-listening',active);refreshIcons()}
 async function stopListening(){state.listening=false;state.starting=false;if(state.processor){state.processor.disconnect();state.processor.onaudioprocess=null;state.processor=null}if(state.source){state.source.disconnect();state.source=null}if(state.stream){state.stream.getTracks().forEach(t=>t.stop());state.stream=null}if(state.context){await state.context.close().catch(()=>{});state.context=null}if(state.recognizer){const recognizer=state.recognizer;state.recognizer=null;recognizer.retrieveFinalResult();setTimeout(()=>recognizer.remove(),500)}renderListening()}
-async function startListening(){if(state.calibrating){toast('Дождитесь окончания калибровки');return}if(!state.modelFile){toast('Сначала установите языковую модель в настройках');setTab('settings');return}state.starting=true;renderListening();try{
-  // Request permission before loading the model, while still in the user gesture.
-  state.stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,channelCount:1}});
-  if(!state.model){const url=URL.createObjectURL(state.modelFile);const model=new Vosk.Model(url);try{await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(new Error('Model loading timed out')),180000);model.on('load',message=>{clearTimeout(timer);message.result?resolve():reject(new Error('Model could not be loaded'))});model.on('error',message=>{clearTimeout(timer);reject(new Error(message.error))})});state.model=model}catch(error){model.terminate();throw error}finally{URL.revokeObjectURL(url)}}
-  state.context=new AudioContext();await state.context.resume();const recognizer=new state.model.KaldiRecognizer(state.context.sampleRate);state.recognizer=recognizer;
-  recognizer.on('result',msg=>{const text=msg.result?.text?.trim();if(text){state.final+=(state.final?' ':'')+text;state.partial='';renderTranscript()}});
-  recognizer.on('partialresult',msg=>{state.partial=msg.result?.partial||'';renderTranscript()});
-  state.source=state.context.createMediaStreamSource(state.stream);state.processor=state.context.createScriptProcessor(4096,1,1);state.processor.onaudioprocess=e=>{if(state.listening)recognizer.acceptWaveform(e.inputBuffer)};state.source.connect(state.processor);state.processor.connect(state.context.destination);state.listening=true;state.starting=false;renderListening();
-}catch(error){console.error(error);await stopListening();toast(error?.name==='NotAllowedError'?'Разрешите доступ к микрофону в браузере':'Не удалось запустить распознавание. Проверьте микрофон и файл модели.')}}
+function showListeningError(error){
+  const message=microphoneError(error,{mediaAvailable:!!navigator.mediaDevices?.getUserMedia,isAndroidApp}); $('#listenLabel').textContent='Не удалось начать разговор'; $('#micTitle').textContent='Не удалось начать'; $('#micDescription').textContent=message; toast(message);
+}
+async function startListening(){
+  if(state.calibrating){toast('Дождитесь окончания калибровки');return}
+  if(modelPreparing){toast('Модель ещё подготавливается. Подождите и попробуйте снова.');return}
+  if(!state.modelFile&&!builtinModel){toast('Сначала установите языковую модель в настройках');setTab('settings');return}
+  state.starting=true;renderListening();
+  try{
+    if(!navigator.mediaDevices?.getUserMedia) throw new Error('MediaDevices unavailable');
+    // Create and resume the context during the button gesture, before permission and model loading.
+    const AudioContextClass=window.AudioContext||window.webkitAudioContext;
+    if(!AudioContextClass) throw Object.assign(new Error('AudioContext unavailable'),{name:'AudioContextError'});
+    state.context=new AudioContextClass();
+    const resumePromise=state.context.resume().catch(error=>{throw Object.assign(new Error(error.message),{name:'AudioContextError'})});
+    // Attach a rejection handler immediately while the system permission dialog is open.
+    resumePromise.catch(()=>{});
+    state.stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,channelCount:1},video:false});
+    if(!state.model){
+      const url=builtinModel?new URL('/bundled-model.bin',location.href).href:URL.createObjectURL(state.modelFile);const model=new Vosk.Model(url);
+      try{
+        await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(new Error('Model loading timed out')),180000);model.on('load',message=>{clearTimeout(timer);message.result?resolve():reject(new Error('Model could not be loaded'))});model.on('error',message=>{clearTimeout(timer);reject(new Error(message.error))})});state.model=model;
+      }catch(error){model.terminate();throw Object.assign(new Error(error.message),{name:'ModelError'})}finally{if(!builtinModel)URL.revokeObjectURL(url)}
+    }
+    await Promise.race([resumePromise,new Promise((_,reject)=>setTimeout(()=>reject(Object.assign(new Error('AudioContext resume timed out'),{name:'AudioContextError'})),8000))]);
+    if(state.context.state!=='running')throw Object.assign(new Error('AudioContext is not running'),{name:'AudioContextError'});
+    const recognizer=new state.model.KaldiRecognizer(state.context.sampleRate);state.recognizer=recognizer;
+    recognizer.on('result',msg=>{const text=msg.result?.text?.trim();if(text){state.final+=(state.final?' ':'')+text;state.partial='';renderTranscript()}});
+    recognizer.on('partialresult',msg=>{state.partial=msg.result?.partial||'';renderTranscript()});
+    recognizer.on('error',msg=>{if(state.recognizer!==recognizer)return;console.error('Speech recognition error',msg.error);stopListening().then(()=>showListeningError(Object.assign(new Error(msg.error),{name:'ModelError'})))});
+    state.source=state.context.createMediaStreamSource(state.stream);state.processor=state.context.createScriptProcessor(4096,1,1);
+    state.processor.onaudioprocess=e=>{if(state.listening){try{recognizer.acceptWaveform(e.inputBuffer)}catch(error){console.error(error);stopListening().then(()=>showListeningError(error))}}};
+    state.source.connect(state.processor);state.processor.connect(state.context.destination);state.listening=true;state.starting=false;renderListening();
+    state.stream.getAudioTracks().forEach(track=>track.addEventListener('ended',()=>{if(state.listening)stopListening().then(()=>showListeningError(Object.assign(new Error('Microphone stopped'),{name:'NotReadableError'})))}));
+  }catch(error){console.error(error);await stopListening();showListeningError(error)}
+}
 $('#listenBtn').onclick=()=>state.listening?stopListening():startListening();
 $('#clearBtn').onclick=()=>{state.final='';state.partial='';renderTranscript();toast('Текст очищен')};
 $('#copyBtn').onclick=async()=>{const text=[state.final,state.partial].filter(Boolean).join(' ');if(!text){toast('Пока нечего копировать');return}try{await navigator.clipboard.writeText(text);toast('Текст скопирован')}catch{toast('Не удалось скопировать текст')}};
 $('#fullscreenBtn').onclick=async()=>{const card=$('#transcriptCard');if(card.classList.contains('in-app-fullscreen')){card.classList.remove('in-app-fullscreen');$('#fullscreenBtn').innerHTML=icon('maximize-2');refreshIcons();return}try{if(document.fullscreenElement)await document.exitFullscreen();else {if(!card.requestFullscreen)throw Error();await card.requestFullscreen()}}catch{card.classList.add('in-app-fullscreen');$('#fullscreenBtn').innerHTML=icon('minimize-2');refreshIcons()}};
 document.addEventListener('fullscreenchange',()=>{$('#fullscreenBtn').innerHTML=icon(document.fullscreenElement?'minimize-2':'maximize-2');$('#fullscreenBtn').setAttribute('aria-label',document.fullscreenElement?'Выйти из полного экрана':'На весь экран');refreshIcons()});
 $('#calibrateBtn').onclick=async()=>{if(state.listening||state.starting){toast('Сначала остановите разговор');return}state.calibrating=true;const b=$('#calibrateBtn');b.disabled=true;$('#calibrationStatus').textContent='Измеряем уровень звука…';let stream,ctx;try{stream=await navigator.mediaDevices.getUserMedia({audio:true});ctx=new AudioContext();const analyser=ctx.createAnalyser();analyser.fftSize=2048;const source=ctx.createMediaStreamSource(stream);source.connect(analyser);const data=new Uint8Array(analyser.fftSize);const levels=[];const start=Date.now();await new Promise(resolve=>{function tick(){analyser.getByteTimeDomainData(data);let sum=0;for(const x of data)sum+=(x-128)**2;const rms=Math.sqrt(sum/data.length)/128;levels.push(rms);$('#meterFill').style.width=Math.min(100,rms*500)+'%';if(Date.now()-start<5000)requestAnimationFrame(tick);else resolve()}tick()});const avg=levels.reduce((a,b)=>a+b,0)/levels.length;$('#calibrationStatus').textContent=avg>.07?'Шумно — попробуйте найти более тихое место':'Готово · уровень фонового шума измерен';}catch{$('#calibrationStatus').textContent='Не удалось получить доступ к микрофону'}finally{stream?.getTracks().forEach(t=>t.stop());await ctx?.close();state.calibrating=false;b.disabled=false;setTimeout(()=>$('#meterFill').style.width='0%',1000)}};
-if('serviceWorker' in navigator && import.meta.env.PROD)navigator.serviceWorker.register('/sw.js').catch(console.error);
+if(!isAndroidApp && 'serviceWorker' in navigator && import.meta.env.PROD)navigator.serviceWorker.register('/sw.js').catch(console.error);
